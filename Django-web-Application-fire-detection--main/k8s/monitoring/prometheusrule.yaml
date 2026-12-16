@@ -1,0 +1,27 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: smartforgreen-alerts
+  namespace: smartforgreen
+  labels:
+    release: observability
+spec:
+  groups:
+    - name: smartforgreen
+      rules:
+        - alert: SmartForGreenUnavailable
+          expr: up{namespace="smartforgreen", service="smartforgreen-web"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: Smart For Green is unavailable
+            description: Prometheus cannot scrape the Django metrics endpoint.
+        - alert: SmartForGreenContainerMemoryHigh
+          expr: container_memory_working_set_bytes{namespace="smartforgreen", container="web"} > 900000000
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Smart For Green container memory is above 900 MB
+            description: Review application memory use and HPA activity.

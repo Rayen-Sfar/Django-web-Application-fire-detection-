@@ -1,0 +1,243 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgis:
+        image: postgis/postgis:16-3.5
+        env:
+          POSTGRES_DB: smartforgreen
+          POSTGRES_USER: smartforgreen
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smartforgreen -d smartforgreen"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+    env:
+      DJANGO_SECRET_KEY: ci-only-not-a-production-secret
+      DJANGO_DEBUG: "true"
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+      DB_NAME: smartforgreen
+      DB_USER: smartforgreen
+      DB_PASSWORD: ci-only-password
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      REDIS_URL: redis://127.0.0.1:6379/0
+      EMAIL_HOST: localhost
+      EMAIL_HOST_USER: ci@example.invalid
+      DEFAULT_FROM_EMAIL: ci@example.invalid
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install geospatial system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdal-bin libgdal-dev libpq-dev
+      - name: Install dependencies
+        run: python -m pip install "GDAL==$(gdal-config --version)" -r requirements.txt coverage
+      - name: Django system checks
+        run: python manage.py check
+      - name: Check migration consistency
+        run: python manage.py makemigrations --check --dry-run
+      - name: Apply migrations
+        run: python manage.py migrate --noinput
+      - name: Run tests with coverage
+        run: |
+          coverage run --source=alerts,authentification,client,home,mymap,superviseur,userAPI manage.py test
+          coverage run --append --source=alerts,authentification,client,home,mymap,superviseur,userAPI manage.py test tests
+      - name: Export coverage
+        if: always()
+        run: coverage xml -o coverage.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  quality:
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+      SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: SonarQube analysis
+        if: ${{ env.SONAR_TOKEN != '' && env.SONAR_PROJECT_KEY != '' && env.SONAR_HOST_URL != '' }}
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ env.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ env.SONAR_HOST_URL }}
+        with:
+          args: >-
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.sources=alerts,authentification,client,home,mymap,superviseur,userAPI
+            -Dsonar.python.version=3.12
+
+  container:
+    runs-on: ubuntu-latest
+    needs: [test, quality]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set image name
+        shell: bash
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/smartforgreen" >> "$GITHUB_ENV"
+      - name: Scan source and configuration
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          load: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan built image
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
+      - name: Configure AWS credentials with OIDC
+        if: ${{ github.event_name == 'push' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Login to Amazon ECR
+        id: ecr-login
+        if: ${{ github.event_name == 'push' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != '' }}
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Login to GHCR
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish image
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        env:
+          AWS_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'smartforgreen' }}
+        run: |
+          docker push "${IMAGE_NAME}:${GITHUB_SHA}"
+          if [ -n "${AWS_REGISTRY:-}" ]; then
+            docker tag "${IMAGE_NAME}:${GITHUB_SHA}" "${AWS_REGISTRY}/${ECR_REPOSITORY}:${GITHUB_SHA}"
+            docker push "${AWS_REGISTRY}/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          fi
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            docker tag "${IMAGE_NAME}:${GITHUB_SHA}" "${IMAGE_NAME}:latest"
+            docker push "${IMAGE_NAME}:latest"
+            if [ -n "${AWS_REGISTRY:-}" ]; then
+              docker tag "${IMAGE_NAME}:${GITHUB_SHA}" "${AWS_REGISTRY}/${ECR_REPOSITORY}:latest"
+              docker push "${AWS_REGISTRY}/${ECR_REPOSITORY}:latest"
+            fi
+          fi
+
+  deploy:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_EKS_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    needs: container
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: latest
+      - name: Configure EKS and application image
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'smartforgreen' }}
+          APP_DOMAIN: ${{ vars.APP_DOMAIN }}
+          ACM_CERTIFICATE_ARN: ${{ vars.ACM_CERTIFICATE_ARN }}
+          MEDIA_ROLE_ARN: ${{ vars.MEDIA_ROLE_ARN }}
+        run: |
+          test -n "$AWS_REGION" && test -n "$EKS_CLUSTER_NAME"
+          test -n "$APP_DOMAIN" && test -n "$ACM_CERTIFICATE_ARN" && test -n "$MEDIA_ROLE_ARN"
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER_NAME"
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ECR_IMAGE="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          sed -i "s|ghcr.io/rayen-sfar/smartforgreen:latest|${ECR_IMAGE}|g" k8s/base/deployment.yaml k8s/base/migration-job.yaml
+          sed -i "s|smartforgreen.example.com|${APP_DOMAIN}|g" k8s/overlays/aws/configmap-patch.yaml k8s/overlays/aws/ingress-patch.yaml
+          sed -i "s|REPLACE_WITH_ACM_CERTIFICATE_ARN|${ACM_CERTIFICATE_ARN}|g" k8s/overlays/aws/ingress-patch.yaml
+          sed -i "s|REPLACE_WITH_TERRAFORM_MEDIA_ROLE_ARN|${MEDIA_ROLE_ARN}|g" k8s/overlays/aws/serviceaccount-patch.yaml
+      - name: Create runtime Kubernetes Secret input
+        env:
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_HOST: ${{ secrets.DB_HOST }}
+          AWS_STORAGE_BUCKET_NAME: ${{ secrets.AWS_STORAGE_BUCKET_NAME }}
+          TTN_MQTT_USERNAME: ${{ secrets.TTN_MQTT_USERNAME }}
+          TTN_MQTT_API_KEY: ${{ secrets.TTN_MQTT_API_KEY }}
+          TTN_MQTT_TOPIC: ${{ secrets.TTN_MQTT_TOPIC }}
+          EMAIL_HOST_USER: ${{ secrets.EMAIL_HOST_USER }}
+          EMAIL_HOST_PASSWORD: ${{ secrets.EMAIL_HOST_PASSWORD }}
+          DEFAULT_FROM_EMAIL: ${{ secrets.DEFAULT_FROM_EMAIL }}
+        run: |
+          test -n "$DJANGO_SECRET_KEY" && test -n "$DB_PASSWORD" && test -n "$DB_HOST"
+          test -n "$AWS_STORAGE_BUCKET_NAME"
+          printf '%s\n' \
+            "DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY}" \
+            "DB_PASSWORD=${DB_PASSWORD}" \
+            "DB_HOST=${DB_HOST}" \
+            "AWS_STORAGE_BUCKET_NAME=${AWS_STORAGE_BUCKET_NAME}" \
+            "TTN_MQTT_USERNAME=${TTN_MQTT_USERNAME}" \
+            "TTN_MQTT_API_KEY=${TTN_MQTT_API_KEY}" \
+            "TTN_MQTT_TOPIC=${TTN_MQTT_TOPIC}" \
+            "EMAIL_HOST_USER=${EMAIL_HOST_USER}" \
+            "EMAIL_HOST_PASSWORD=${EMAIL_HOST_PASSWORD}" \
+            "DEFAULT_FROM_EMAIL=${DEFAULT_FROM_EMAIL}" > k8s/base/secrets.env
+      - name: Deploy to EKS
+        run: |
+          kubectl apply -k k8s/overlays/aws
+          kubectl wait --namespace smartforgreen --for=condition=complete job/smartforgreen-migrate --timeout=10m
+          kubectl rollout status deployment/smartforgreen-web --namespace smartforgreen --timeout=5m

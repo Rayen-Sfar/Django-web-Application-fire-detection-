@@ -1,0 +1,29 @@
+groups:
+  - name: smartforgreen-availability
+    rules:
+      - alert: ApplicationMetricsUnavailable
+        expr: up{job="smartforgreen"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Smart For Green metrics endpoint is unavailable
+          description: Prometheus has not scraped the application successfully for 2 minutes.
+
+      - alert: ContainerMetricsUnavailable
+        expr: up{job="cadvisor"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Container metrics are unavailable
+          description: cAdvisor has not been scraped successfully for 5 minutes.
+
+      - alert: ApplicationContainerHighMemory
+        expr: (container_memory_working_set_bytes{container_label_com_docker_compose_service="web"} / container_spec_memory_limit_bytes{container_label_com_docker_compose_service="web"}) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Application container memory usage is above 90 percent
+          description: Review application memory usage and container limits.

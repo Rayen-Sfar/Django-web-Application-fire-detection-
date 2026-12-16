@@ -1,0 +1,83 @@
+---
+- name: Configure an existing EKS cluster for Smart For Green
+  hosts: local
+  gather_facts: false
+  vars:
+    project_root: "{{ playbook_dir }}/.."
+    secret_file: "{{ project_root }}/k8s/base/secrets.env"
+    kustomize_path: "{{ project_root }}/k8s/overlays/aws"
+    aws_region: eu-west-1
+    eks_cluster_name: smartforgreen-eks
+  tasks:
+    - name: Require AWS deployment variables
+      ansible.builtin.assert:
+        that:
+          - aws_region | length > 0
+          - eks_cluster_name | length > 0
+        fail_msg: "Pass aws_region and eks_cluster_name with --extra-vars."
+
+    - name: Check that the generated application credentials are prepared
+      ansible.builtin.stat:
+        path: "{{ secret_file }}"
+      register: app_secret_file
+
+    - name: Require the local ignored credentials file
+      ansible.builtin.assert:
+        that:
+          - app_secret_file.stat.exists
+        fail_msg: "Create k8s/base/secrets.env locally and populate it from AWS Secrets Manager outputs."
+
+    - name: Configure kubectl access to EKS
+      ansible.builtin.command:
+        argv:
+          - aws
+          - eks
+          - update-kubeconfig
+          - --region
+          - "{{ aws_region }}"
+          - --name
+          - "{{ eks_cluster_name }}"
+      changed_when: false
+
+    - name: Ensure the application namespace exists
+      ansible.builtin.shell: >-
+        kubectl create namespace smartforgreen
+        --dry-run=client -o yaml | kubectl apply -f -
+      args:
+        executable: /bin/sh
+      register: namespace_apply
+      changed_when: "'created' in namespace_apply.stdout or 'configured' in namespace_apply.stdout"
+
+    - name: Apply AWS Kustomize overlay
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - -k
+          - "{{ kustomize_path }}"
+      register: aws_apply
+      changed_when: "'created' in aws_apply.stdout or 'configured' in aws_apply.stdout"
+
+    - name: Wait for RDS migrations to complete
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - wait
+          - --namespace
+          - smartforgreen
+          - --for=condition=complete
+          - job/smartforgreen-migrate
+          - --timeout=10m
+      changed_when: false
+
+    - name: Wait for the Django deployment
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - rollout
+          - status
+          - deployment/smartforgreen-web
+          - --namespace
+          - smartforgreen
+          - --timeout=5m
+      changed_when: false

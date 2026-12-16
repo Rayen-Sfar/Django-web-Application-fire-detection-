@@ -1,0 +1,34 @@
+grafana:
+  admin:
+    existingSecret: smartforgreen-grafana
+    userKey: admin_user
+    passwordKey: admin_password
+  dashboardsConfigMaps:
+    smartforgreen: smartforgreen-dashboard
+  service:
+    type: ClusterIP
+
+prometheus:
+  service:
+    type: ClusterIP
+  prometheusSpec:
+    retention: 7d
+    serviceMonitorSelector:
+      matchLabels:
+        release: observability
+    serviceMonitorNamespaceSelector: {}
+    ruleSelector:
+      matchLabels:
+        release: observability
+    ruleNamespaceSelector: {}
+
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    replicas: 1
+
+nodeExporter:
+  enabled: true
+
+kubeStateMetrics:
+  enabled: true

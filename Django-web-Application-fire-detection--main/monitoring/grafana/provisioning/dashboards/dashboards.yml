@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Smart For Green
+    orgId: 1
+    folder: Smart For Green
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /var/lib/grafana/dashboards

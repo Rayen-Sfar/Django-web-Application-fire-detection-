@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smartforgreen-web
+  namespace: smartforgreen
+  labels:
+    app.kubernetes.io/name: smartforgreen-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: smartforgreen-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smartforgreen-web
+    spec:
+      serviceAccountName: smartforgreen-web
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: ghcr.io/rayen-sfar/smartforgreen:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: smartforgreen-config
+          env:
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: DJANGO_SECRET_KEY
+            - name: AWS_STORAGE_BUCKET_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: AWS_STORAGE_BUCKET_NAME
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: DB_PASSWORD
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: DB_HOST
+            - name: TTN_MQTT_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: TTN_MQTT_USERNAME
+            - name: TTN_MQTT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: TTN_MQTT_API_KEY
+            - name: TTN_MQTT_TOPIC
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: TTN_MQTT_TOPIC
+            - name: EMAIL_HOST_USER
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: EMAIL_HOST_USER
+            - name: EMAIL_HOST_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: EMAIL_HOST_PASSWORD
+            - name: DEFAULT_FROM_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: smartforgreen-secrets
+                  key: DEFAULT_FROM_EMAIL
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /healthz/
+              port: http
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz/
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz/
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]

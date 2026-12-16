@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: smartforgreen
+resources:
+  - ../../base
+  - postgres.yaml
+  - media.yaml
+patches:
+  - path: media-patch.yaml
+  - path: configmap-patch.yaml
+images:
+  - name: ghcr.io/rayen-sfar/smartforgreen
+    newName: smartforgreen
+    newTag: dev

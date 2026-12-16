@@ -1,0 +1,70 @@
+---
+- name: Deploy Smart For Green to a local Kubernetes cluster
+  hosts: local
+  gather_facts: false
+  vars:
+    project_root: "{{ playbook_dir }}/.."
+    secret_file: "{{ project_root }}/k8s/base/secrets.env"
+    kustomize_path: "{{ project_root }}/k8s/overlays/local"
+  tasks:
+    - name: Verify kubectl is installed
+      ansible.builtin.command: kubectl version --client
+      changed_when: false
+
+    - name: Verify local Kubernetes cluster is reachable
+      ansible.builtin.command: kubectl cluster-info
+      changed_when: false
+
+    - name: Check that local Kubernetes secrets are prepared
+      ansible.builtin.stat:
+        path: "{{ secret_file }}"
+      register: local_secret_file
+
+    - name: Require an ignored local secret file
+      ansible.builtin.assert:
+        that:
+          - local_secret_file.stat.exists
+        fail_msg: "Copy k8s/base/secrets.env.example to k8s/base/secrets.env and set unique credentials first."
+
+    - name: Ensure the application namespace exists
+      ansible.builtin.shell: >-
+        kubectl create namespace smartforgreen
+        --dry-run=client -o yaml | kubectl apply -f -
+      args:
+        executable: /bin/sh
+      register: namespace_apply
+      changed_when: "'created' in namespace_apply.stdout or 'configured' in namespace_apply.stdout"
+
+    - name: Apply local Kustomize overlay
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - -k
+          - "{{ kustomize_path }}"
+      register: local_apply
+      changed_when: "'created' in local_apply.stdout or 'configured' in local_apply.stdout"
+
+    - name: Wait for the database migration job
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - wait
+          - --namespace
+          - smartforgreen
+          - --for=condition=complete
+          - job/smartforgreen-migrate
+          - --timeout=10m
+      changed_when: false
+
+    - name: Wait for Django deployment
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - rollout
+          - status
+          - deployment/smartforgreen-web
+          - --namespace
+          - smartforgreen
+          - --timeout=5m
+      changed_when: false
